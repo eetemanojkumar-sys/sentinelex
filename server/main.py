@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import DateTime, Float, Integer, JSON, String, Text, UniqueConstraint, create_engine, desc, select, update
+from sqlalchemy import DateTime, Float, Index, Integer, JSON, String, Text, UniqueConstraint, create_engine, desc, select, update
 
 from server.intelligence import analyze_alerts, evaluate_metric_rules, forecast_series
 from sqlalchemy.exc import IntegrityError
