@@ -5,7 +5,7 @@ explainable findings; it never executes remediation actions.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from math import isfinite
 from typing import Any, Iterable
 
@@ -204,7 +204,7 @@ def forecast_series(
     hours_to_threshold = (threshold - ys[-1]) / slope
     if hours_to_threshold < 0:
         hours_to_threshold = 0.0
-    eta = datetime.fromtimestamp(points[-1][0] + hours_to_threshold * 3600).astimezone().isoformat()
+    eta = datetime.fromtimestamp(points[-1][0] + hours_to_threshold * 3600, timezone.utc).isoformat()
     confidence = "high" if len(points) >= 8 and r_squared >= 0.85 else (
         "medium" if len(points) >= 6 and r_squared >= 0.65 else "low"
     )
