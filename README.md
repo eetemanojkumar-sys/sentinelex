@@ -74,6 +74,17 @@ cd agent
 python -m unittest discover -v
 ```
 
+## Alert and incident intelligence
+
+The `feat/alert-incident-intelligence` development line adds a deterministic
+Alert Manager, host-level incident correlation, read-only investigation endpoint,
+and trend-based capacity forecasts from historical CPU, memory, and disk samples.
+Forecasts require at least four samples spanning 15 minutes and are estimates,
+not guarantees. No LLM, machine-learning package, or automated remediation is used.
+
+See [Alert and Incident Intelligence](docs/ALERT_INCIDENT_INTELLIGENCE.md) for
+thresholds, API routes, lifecycle behavior, and operational limitations.
+
 ## Project status
 
 SentinelX is under active development. Review CI and release notes before production use.
