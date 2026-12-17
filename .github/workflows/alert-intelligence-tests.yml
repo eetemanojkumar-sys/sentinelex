@@ -1,0 +1,22 @@
+name: SentinelX alert intelligence tests
+
+on:
+  push:
+    branches: [feat/alert-incident-intelligence]
+  pull_request:
+    branches: [cross-platform-v1, main]
+
+jobs:
+  server-intelligence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install server dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Compile server modules
+        run: python -m py_compile server/main.py server/intelligence.py
+      - name: Run server regression and intelligence tests
+        run: python -m unittest server.test_intelligence server.test_ingestion server.test_auth -v
