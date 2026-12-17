@@ -10,7 +10,9 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import DateTime, Integer, JSON, String, UniqueConstraint, create_engine, desc, select, update
+from sqlalchemy import DateTime, Float, Integer, JSON, String, Text, UniqueConstraint, create_engine, desc, select, update
+
+from server.intelligence import analyze_alerts, evaluate_metric_rules, forecast_series
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -116,6 +118,54 @@ class SecurityEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
 
 
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+    __table_args__ = (Index("ix_alerts_host_state_last_seen", "host_id", "state", "last_seen"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    host_id: Mapped[str] = mapped_column(String(255), index=True)
+    rule_key: Mapped[str] = mapped_column(String(255), index=True)
+    incident_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    severity: Mapped[str] = mapped_column(String(20), default="warning")
+    title: Mapped[str] = mapped_column(String(255))
+    message: Mapped[str] = mapped_column(String(1000))
+    value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
+    state: Mapped[str] = mapped_column(String(20), default="open", index=True)
+    occurrences: Mapped[int] = mapped_column(Integer, default=1)
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Incident(Base):
+    __tablename__ = "incidents"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    host_id: Mapped[str] = mapped_column(String(255), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    severity: Mapped[str] = mapped_column(String(20), default="warning")
+    state: Mapped[str] = mapped_column(String(20), default="open", index=True)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    probable_cause: Mapped[str] = mapped_column(Text, default="")
+    evidence: Mapped[list] = mapped_column(JSON, default=list)
+    recommendations: Mapped[list] = mapped_column(JSON, default=list)
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AlertHistory(Base):
+    __tablename__ = "alert_history"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    alert_id: Mapped[str] = mapped_column(String(36), index=True)
+    action: Mapped[str] = mapped_column(String(30))
+    actor: Mapped[str] = mapped_column(String(100), default="system")
+    note: Mapped[str] = mapped_column(String(1000), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
 Base.metadata.create_all(bind=engine)
 if not ADMIN_PASSWORD:
     raise RuntimeError("SENTINELX_ADMIN_PASSWORD must be configured before starting SentinelX")
@@ -142,6 +192,130 @@ def db_session():
         yield db
     finally:
         db.close()
+
+
+
+
+def _active_alert_query(host_id: str):
+    return select(Alert).where(
+        Alert.host_id == host_id,
+        Alert.state.in_(("open", "acknowledged")),
+    )
+
+
+def _record_alert(db: Session, host_id: str, rule_key: str, severity: str,
+                  title: str, message: str, now: datetime,
+                  value: float | None = None, threshold: float | None = None):
+    row = db.scalar(
+        _active_alert_query(host_id).where(Alert.rule_key == rule_key)
+        .order_by(desc(Alert.last_seen))
+    )
+    if row is None:
+        row = Alert(
+            id=str(uuid.uuid4()), host_id=host_id, rule_key=rule_key,
+            severity=severity, title=title, message=message,
+            value=value, threshold=threshold, state="open",
+            first_seen=now, last_seen=now,
+        )
+        db.add(row)
+        db.flush()
+        db.add(AlertHistory(alert_id=row.id, action="triggered", note=message[:1000]))
+    else:
+        if row.severity != severity:
+            db.add(AlertHistory(alert_id=row.id, action="severity_changed",
+                                note=f"{row.severity} -> {severity}"))
+        if (now - row.last_seen).total_seconds() >= 300:
+            row.occurrences += 1
+        row.severity = severity
+        row.title = title
+        row.message = message
+        row.value = value
+        row.threshold = threshold
+        row.last_seen = now
+    return row
+
+
+def _refresh_incident_for_host(db: Session, host_id: str, now: datetime):
+    active = db.scalars(_active_alert_query(host_id).order_by(desc(Alert.last_seen))).all()
+    incident = db.scalar(select(Incident).where(
+        Incident.host_id == host_id, Incident.state.in_(("open", "investigating"))
+    ).order_by(desc(Incident.last_seen)))
+    if not active:
+        if incident:
+            incident.state = "resolved"
+            incident.resolved_at = now
+            incident.last_seen = now
+        return
+
+    analysis = analyze_alerts([{
+        "rule_key": item.rule_key,
+        "metric": item.rule_key.split(".", 1)[0].split(":", 1)[0],
+        "severity": item.severity,
+        "title": item.title,
+        "value": item.value,
+        "threshold": item.threshold,
+        "unit": "%",
+    } for item in active])
+    if incident is None:
+        incident = Incident(
+            id=str(uuid.uuid4()), host_id=host_id,
+            title=f"Resource or security incident on {host_id}",
+            first_seen=now, last_seen=now,
+        )
+        db.add(incident)
+        db.flush()
+    incident.severity = analysis["severity"]
+    incident.summary = analysis["summary"]
+    incident.probable_cause = analysis["probable_cause"]
+    incident.evidence = analysis["evidence"]
+    incident.recommendations = analysis["recommendations"]
+    incident.last_seen = now
+    for item in active:
+        item.incident_id = incident.id
+
+
+def _process_metric_alerts(db: Session, host_id: str, metrics: dict[str, Any], now: datetime):
+    current = {item["rule_key"]: item for item in evaluate_metric_rules(metrics)}
+    active_metric_alerts = db.scalars(
+        _active_alert_query(host_id).where(
+            Alert.rule_key.like("cpu.%") |
+            Alert.rule_key.like("memory.%") |
+            Alert.rule_key.like("disk.%")
+        )
+    ).all()
+    for existing in active_metric_alerts:
+        if existing.rule_key not in current:
+            existing.state = "resolved"
+            existing.resolved_at = now
+            db.add(AlertHistory(alert_id=existing.id, action="auto_resolved",
+                                note="Metric returned below its warning threshold."))
+    for rule_key, item in current.items():
+        _record_alert(
+            db, host_id, rule_key, item["severity"], item["title"],
+            item["message"], now, item["value"], item["threshold"],
+        )
+    _refresh_incident_for_host(db, host_id, now)
+
+
+def _alert_json(row: Alert):
+    return {
+        "id": row.id, "host_id": row.host_id, "incident_id": row.incident_id,
+        "rule_key": row.rule_key, "severity": row.severity, "title": row.title,
+        "message": row.message, "value": row.value, "threshold": row.threshold,
+        "state": row.state, "occurrences": row.occurrences,
+        "first_seen": row.first_seen, "last_seen": row.last_seen,
+        "acknowledged_at": row.acknowledged_at, "resolved_at": row.resolved_at,
+    }
+
+
+def _incident_json(row: Incident):
+    return {
+        "id": row.id, "host_id": row.host_id, "title": row.title,
+        "severity": row.severity, "state": row.state, "summary": row.summary,
+        "probable_cause": row.probable_cause, "evidence": row.evidence,
+        "recommendations": row.recommendations, "first_seen": row.first_seen,
+        "last_seen": row.last_seen, "resolved_at": row.resolved_at,
+    }
 
 
 def current_admin(request: Request, db: Session):
@@ -375,6 +549,12 @@ def ingest(payload: TelemetryIn, x_agent_token: str | None = Header(default=None
             message=event.message,
             details=event.details,
         ))
+        if event.severity in {"high", "critical"}:
+            _record_alert(
+                db, payload.host_id, f"event:{event.event_type}", event.severity,
+                f"Security event: {event.event_type}", event.message, now,
+            )
+    _process_metric_alerts(db, payload.host_id, payload.metrics, now)
     db.commit()
     return {"accepted": True, "host_id": payload.host_id,
             "events_received": len(payload.events)}
@@ -498,3 +678,136 @@ def metrics_history(host_id: str, metric: str = "cpu", limit: int = 120,
         if metric == "network" or sample.get("value") is not None:
             samples.append(sample)
     return {"host_id": host_id, "metric": metric, "samples": samples}
+
+
+@app.get("/api/v1/admin/alerts")
+def list_alerts(request: Request, state: str = "active", limit: int = 100,
+                db: Session = Depends(db_session)):
+    current_admin(request, db)
+    limit = max(1, min(limit, 500))
+    query = select(Alert)
+    if state == "active":
+        query = query.where(Alert.state.in_(("open", "acknowledged")))
+    elif state != "all":
+        query = query.where(Alert.state == state)
+    rows = db.scalars(query.order_by(desc(Alert.last_seen)).limit(limit)).all()
+    return [_alert_json(row) for row in rows]
+
+
+@app.post("/api/v1/admin/alerts/{alert_id}/acknowledge")
+def acknowledge_alert(alert_id: str, request: Request, db: Session = Depends(db_session)):
+    current_admin(request, db)
+    row = db.get(Alert, alert_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    if row.state == "resolved":
+        raise HTTPException(status_code=409, detail="Resolved alerts cannot be acknowledged")
+    if row.state != "acknowledged":
+        row.state = "acknowledged"
+        row.acknowledged_at = datetime.now(timezone.utc)
+        db.add(AlertHistory(alert_id=row.id, action="acknowledged", actor="administrator"))
+        db.commit()
+    return _alert_json(row)
+
+
+@app.post("/api/v1/admin/alerts/{alert_id}/resolve")
+def resolve_alert(alert_id: str, request: Request, db: Session = Depends(db_session)):
+    current_admin(request, db)
+    row = db.get(Alert, alert_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    if row.state != "resolved":
+        now = datetime.now(timezone.utc)
+        row.state = "resolved"
+        row.resolved_at = now
+        db.add(AlertHistory(alert_id=row.id, action="resolved", actor="administrator"))
+        db.flush()
+        _refresh_incident_for_host(db, row.host_id, now)
+        db.commit()
+    return _alert_json(row)
+
+
+@app.get("/api/v1/admin/incidents")
+def list_incidents(request: Request, state: str = "active", limit: int = 100,
+                   db: Session = Depends(db_session)):
+    current_admin(request, db)
+    limit = max(1, min(limit, 500))
+    query = select(Incident)
+    if state == "active":
+        query = query.where(Incident.state.in_(("open", "investigating")))
+    elif state != "all":
+        query = query.where(Incident.state == state)
+    rows = db.scalars(query.order_by(desc(Incident.last_seen)).limit(limit)).all()
+    return [_incident_json(row) for row in rows]
+
+
+@app.get("/api/v1/admin/incidents/{incident_id}/investigation")
+def investigate_incident(incident_id: str, request: Request,
+                         db: Session = Depends(db_session)):
+    """Read-only deterministic investigation agent; never changes a host."""
+    current_admin(request, db)
+    incident = db.get(Incident, incident_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    alerts = db.scalars(select(Alert).where(Alert.incident_id == incident_id)
+                        .order_by(desc(Alert.last_seen))).all()
+    analysis = analyze_alerts([{
+        "rule_key": item.rule_key,
+        "metric": item.rule_key.split(".", 1)[0].split(":", 1)[0],
+        "severity": item.severity,
+        "title": item.title,
+        "value": item.value,
+        "threshold": item.threshold,
+        "unit": "%",
+    } for item in alerts if item.state != "resolved"])
+    return {
+        "agent": "sentinelx-read-only-investigator",
+        "mode": "deterministic",
+        "automated_remediation": False,
+        "incident": _incident_json(incident),
+        "analysis": analysis,
+        "related_alerts": [_alert_json(item) for item in alerts],
+    }
+
+
+@app.get("/api/v1/admin/predictions")
+def capacity_predictions(host_id: str, request: Request, db: Session = Depends(db_session)):
+    """Estimate time-to-threshold from stored telemetry; no forecast without history."""
+    current_admin(request, db)
+    rows = db.scalars(select(Telemetry).where(Telemetry.host_id == host_id)
+                      .order_by(desc(Telemetry.received_at)).limit(200)).all()
+    rows = list(reversed(rows))
+    result = {"host_id": host_id, "forecasts": []}
+
+    cpu_samples = []
+    memory_samples = []
+    disk_samples: dict[str, list[tuple[float, float]]] = {}
+    for row in rows:
+        recorded = row.received_at
+        if recorded.tzinfo is None:
+            recorded = recorded.replace(tzinfo=timezone.utc)
+        timestamp = recorded.timestamp()
+        metrics = row.metrics or {}
+        cpu = metrics.get("cpu_percent")
+        if isinstance(cpu, (int, float)) and not isinstance(cpu, bool):
+            cpu_samples.append((timestamp, float(cpu)))
+        memory = metrics.get("memory") or {}
+        if isinstance(memory, dict) and isinstance(memory.get("percent"), (int, float)):
+            memory_samples.append((timestamp, float(memory["percent"])))
+        disks = metrics.get("disk") or {}
+        if isinstance(disks, dict):
+            for mountpoint, volume in disks.items():
+                if isinstance(volume, dict) and isinstance(volume.get("percent"), (int, float)):
+                    disk_samples.setdefault(str(mountpoint), []).append((timestamp, float(volume["percent"])))
+
+    if cpu_samples:
+        result["forecasts"].append({"metric": "cpu", **forecast_series(cpu_samples)})
+    if memory_samples:
+        result["forecasts"].append({"metric": "memory", **forecast_series(memory_samples)})
+    for mountpoint, samples in sorted(disk_samples.items()):
+        result["forecasts"].append({
+            "metric": "disk", "mountpoint": mountpoint, **forecast_series(samples)
+        })
+    return result
+
+
