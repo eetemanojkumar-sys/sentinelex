@@ -2,6 +2,7 @@
 import hmac
 import os
 import secrets
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
